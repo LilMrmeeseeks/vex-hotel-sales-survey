@@ -3,3 +3,5 @@ Thumbs.db
 .env
 .env.*
 node_modules/
+v22_verify/
+v221_verify/
