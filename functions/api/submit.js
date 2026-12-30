@@ -2,18 +2,11 @@
  * 腾讯云 EdgeOne Makers (Pages) / Cloudflare Pages 原生边缘函数
  * 自动挂载路由：POST /api/submit（GET /api/submit 用于状态自检）
  *
- * 三种 0 元/官方接入模式（自动识别，按优先级命中）：
- *
- * 【模式 1（推荐 · 0 元免升级飞书套餐）：多维表格个人授权码 PersonalBaseToken】
- *   - FEISHU_PERSONAL_TOKEN（必填）：多维表格右上角「插件 → 自定义插件 → 获取授权码」得到的 pt-xxx
- *   - FEISHU_APP_TOKEN（必填）：表格链接 /base/ 后面的那串 ID（如 H0fDbPCG4a1ZgqsESE8cUnmR6wg）
- *   - FEISHU_TABLE_ID（选填）：留空则自动读取该多维表格的第 1 张数据表，且自动补齐缺失的 18+1 列！
- *
- * 【模式 2（免费企业自建应用）】：
- *   - FEISHU_APP_ID + FEISHU_APP_SECRET + FEISHU_APP_TOKEN（+ 选填 FEISHU_TABLE_ID）
- *
- * 【模式 3（飞书付费版 Webhook 触发器）】：
- *   - FEISHU_WEBHOOK_URL
+ * 三种接入模式（自动识别）：
+ * 【模式 1（推荐 · 0 元免升级）】：FEISHU_PERSONAL_TOKEN + FEISHU_APP_TOKEN（+ 选填 FEISHU_TABLE_ID）
+ *   直连飞书多维表格专用域名 https://base-api.feishu.cn
+ * 【模式 2（免费企业自建应用）】：FEISHU_APP_ID + FEISHU_APP_SECRET + FEISHU_APP_TOKEN
+ * 【模式 3（飞书 Webhook 触发器）】：FEISHU_WEBHOOK_URL
  */
 
 const JSON_HEADERS = {
@@ -55,18 +48,12 @@ function formatBeijingTime(date = new Date()) {
   return bj.toISOString().replace('T', ' ').slice(0, 19);
 }
 
-async function fetchJson(url, options = {}, timeoutMs = 10000) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const resp = await fetch(url, { ...options, signal: controller.signal });
-    const text = await resp.text();
-    let data = null;
-    try { data = JSON.parse(text); } catch (_) {}
-    return { ok: resp.ok, status: resp.status, text, data };
-  } finally {
-    clearTimeout(timer);
-  }
+async function fetchJson(url, options = {}) {
+  const resp = await fetch(url, options);
+  const text = await resp.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch (_) {}
+  return { ok: resp.ok, status: resp.status, text, data };
 }
 
 function detectMode(env) {
@@ -83,7 +70,7 @@ async function getTenantAccessToken(appId, appSecret) {
     body: JSON.stringify({ app_id: appId, app_secret: appSecret })
   });
   if (!r.ok || !r.data || r.data.code !== 0 || !r.data.tenant_access_token) {
-    throw new Error('获取飞书应用令牌失败：' + (r.data?.msg || r.text.slice(0, 160)));
+    throw new Error('获取飞书令牌失败：' + (r.data?.msg || r.text.slice(0, 120)));
   }
   return r.data.tenant_access_token;
 }
@@ -95,54 +82,63 @@ async function resolveTableId(apiBase, appToken, authHeader, configuredTableId) 
     headers: { Authorization: authHeader }
   });
   if (!r.ok || !r.data || r.data.code !== 0) {
-    throw new Error('读取飞书数据表列表失败：' + (r.data?.msg || r.text.slice(0, 160)));
+    throw new Error(`读取数据表失败(${r.status})：` + (r.data?.msg || r.text.slice(0, 120)));
   }
   const first = r.data?.data?.items?.[0]?.table_id;
-  if (!first) throw new Error('该多维表格下未找到数据表');
+  if (!first) throw new Error('多维表格下未找到数据表');
   return first;
 }
 
-async function ensureFieldsExist(apiBase, appToken, tableId, authHeader, fieldsObj) {
+async function filterToExistingFields(apiBase, appToken, tableId, authHeader, cleanPayload) {
   const r = await fetchJson(`${apiBase}/open-apis/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/fields?page_size=100`, {
     method: 'GET',
     headers: { Authorization: authHeader }
   });
   if (!r.ok || !r.data || r.data.code !== 0) {
-    // 读取字段失败时不阻断写入，直接交由写入接口校验
-    return;
+    return cleanPayload;
   }
-  const existing = new Set((r.data?.data?.items || []).map(x => x.field_name));
-  const missing = Object.keys(fieldsObj).filter(name => !existing.has(name));
-  for (const fieldName of missing) {
-    await fetchJson(`${apiBase}/open-apis/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/fields`, {
-      method: 'POST',
-      headers: {
-        Authorization: authHeader,
-        'Content-Type': 'application/json; charset=utf-8'
-      },
-      body: JSON.stringify({ field_name: fieldName, type: 1 })
-    });
+  const items = r.data?.data?.items || [];
+  if (!items.length) return cleanPayload;
+  const existing = new Set(items.map(x => x.field_name));
+  const matched = {};
+  const extraLines = [];
+  for (const [k, v] of Object.entries(cleanPayload)) {
+    if (existing.has(k)) {
+      matched[k] = v;
+    } else if (v) {
+      extraLines.push(`${k}：${v}`);
+    }
   }
+  // 如果表里缺少数列（如提交时间），把非空内容并入明细列防丢；如果一列都没对上，写入表格首列兜底
+  if (extraLines.length && existing.has('访谈总评与分题明细')) {
+    matched['访谈总评与分题明细'] = [matched['访谈总评与分题明细'] || '', ...extraLines].filter(Boolean).join('\n');
+  }
+  if (!Object.keys(matched).length) {
+    const primaryName = items[0].field_name;
+    matched[primaryName] = `${cleanPayload['门店名/代号']}（${cleanPayload['城市'] || '未填城市'}）\n` + extraLines.join('\n');
+  }
+  return matched;
 }
 
 async function writeToBitable(apiBase, appToken, configuredTableId, token, cleanPayload) {
   const authHeader = `Bearer ${token}`;
   const tableId = await resolveTableId(apiBase, appToken, authHeader, configuredTableId);
-  await ensureFieldsExist(apiBase, appToken, tableId, authHeader, cleanPayload);
+  const fieldsToWrite = await filterToExistingFields(apiBase, appToken, tableId, authHeader, cleanPayload);
   const r = await fetchJson(`${apiBase}/open-apis/bitable/v1/apps/${encodeURIComponent(appToken)}/tables/${encodeURIComponent(tableId)}/records`, {
     method: 'POST',
     headers: {
       Authorization: authHeader,
       'Content-Type': 'application/json; charset=utf-8'
     },
-    body: JSON.stringify({ fields: cleanPayload })
+    body: JSON.stringify({ fields: fieldsToWrite })
   });
   if (!r.ok || !r.data || r.data.code !== 0) {
-    throw new Error('写入飞书记录失败：' + (r.data?.msg || r.text.slice(0, 200)));
+    throw new Error(`写入飞书失败(${r.status})：` + (r.data?.msg || r.text.slice(0, 160)));
   }
   return {
     tableId,
-    recordId: r.data?.data?.record?.record_id || ''
+    recordId: r.data?.data?.record?.record_id || '',
+    writtenColumns: Object.keys(fieldsToWrite).length
   };
 }
 
@@ -157,6 +153,7 @@ export async function onRequestGet(context) {
     ok: true,
     service: 'vex-hotel-sales-survey',
     mode,
+    apiHost: mode === 'personal_base_token' ? 'base-api.feishu.cn' : (mode === 'app_secret' ? 'open.feishu.cn' : 'webhook'),
     webhookConfigured: mode !== 'none'
   });
 }
@@ -199,7 +196,7 @@ export async function onRequestPost(context) {
 
     if (mode === 'personal_base_token') {
       const res = await writeToBitable(
-        'https://base-open.feishu.cn',
+        'https://base-api.feishu.cn',
         env.FEISHU_APP_TOKEN.trim(),
         (env.FEISHU_TABLE_ID || '').trim(),
         env.FEISHU_PERSONAL_TOKEN.trim(),
@@ -211,6 +208,7 @@ export async function onRequestPost(context) {
         mode,
         message: '已成功写入飞书多维表格',
         recordId: res.recordId,
+        writtenColumns: res.writtenColumns,
         submittedAt: cleanPayload['提交时间']
       });
     }
@@ -230,11 +228,11 @@ export async function onRequestPost(context) {
         mode,
         message: '已成功写入飞书多维表格',
         recordId: res.recordId,
+        writtenColumns: res.writtenColumns,
         submittedAt: cleanPayload['提交时间']
       });
     }
 
-    // mode === 'webhook'
     const r = await fetchJson(env.FEISHU_WEBHOOK_URL.trim(), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
@@ -245,7 +243,7 @@ export async function onRequestPost(context) {
         ok: false,
         code: 'FEISHU_WEBHOOK_ERROR',
         message: r.data?.msg || '飞书接口返回异常',
-        detail: r.text.slice(0, 200)
+        detail: r.text.slice(0, 160)
       }, 502);
     }
     return jsonRes({
@@ -259,7 +257,7 @@ export async function onRequestPost(context) {
     return jsonRes({
       ok: false,
       code: 'INTERNAL_ERROR',
-      message: err?.name === 'AbortError' ? '连接飞书超时，请重试' : (err?.message || '服务处理异常')
+      message: String(err?.message || '服务处理异常')
     }, 500);
   }
 }
