@@ -1,0 +1,10 @@
+{
+  "name": "vex-hotel-sales-survey",
+  "entry": "./src/worker.js",
+  "assets": {
+    "directory": "."
+  },
+  "edgeFunctionFirst": [
+    "/api/*"
+  ]
+}

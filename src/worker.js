@@ -13,6 +13,10 @@ export default {
         headers: { 'Content-Type': 'application/json; charset=utf-8' }
       });
     }
-    return env.ASSETS.fetch(request);
+    const assetsBinding = env?.ASSETS || env?.Assets;
+    if (assetsBinding && typeof assetsBinding.fetch === 'function') {
+      return assetsBinding.fetch(request);
+    }
+    return new Response('Not Found', { status: 404 });
   }
 };
