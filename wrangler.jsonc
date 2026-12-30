@@ -1,0 +1,9 @@
+{
+  "name": "vex-hotel-sales-survey",
+  "main": "./src/worker.js",
+  "compatibility_date": "2025-12-01",
+  "assets": {
+    "directory": ".",
+    "binding": "ASSETS"
+  }
+}
